@@ -149,25 +149,44 @@ static void hooks_setMethodCallHandler(id self, SEL _cmd, FlutterMethodCallHandl
     FlutterMethodCallHandler hooked = ^(FlutterMethodCall *call, FlutterResult result) {
         NSString *method = call.method ?: @"";
         NSDictionary *args = [call arguments];
+        // 保留原始参数，完整记录类型和内容
+        NSString *argType = [args isKindOfClass:[NSDictionary class]] ? @"dict" :
+                            [args isKindOfClass:[NSArray class]] ? @"array" :
+                            [args isKindOfClass:[NSString class]] ? @"string" :
+                            [args isKindOfClass:[NSNumber class]] ? @"number" :
+                            args ? NSStringFromClass([args class]) : @"nil";
+        diag([NSString stringWithFormat:@"%@ :: %@ argType=%@", name, method, argType]);
+        if ([args isKindOfClass:[NSDictionary class]]) {
+            diag([NSString stringWithFormat:@"keys=%@", [[args allKeys] componentsJoinedByString:@","]]);
+            for (NSString *k in args) {
+                diag([NSString stringWithFormat:@"  %@=%@", k, args[k]]);
+            }
+        } else if (args) {
+            diag([NSString stringWithFormat:@"arg=%@", args]);
+        }
+
         NSString *rewardId = @"";
         if ([args isKindOfClass:[NSDictionary class]]) {
-            for (NSString *k in @[@"rewardId", @"id", @"adId", @"posId"]) {
-                if ([args[k] isKindOfClass:[NSString class]]) { rewardId = args[k]; break; }
+            for (NSString *k in @[@"rewardId", @"id", @"adId", @"posId", @"placementId", @"unitId"]) {
+                id v = args[k];
+                if ([v isKindOfClass:[NSString class]]) { rewardId = v; break; }
+                if ([v isKindOfClass:[NSNumber class]]) { rewardId = [v stringValue]; break; }
             }
+        } else if ([args isKindOfClass:[NSString class]]) {
+            rewardId = args;
+        } else if ([args isKindOfClass:[NSNumber class]]) {
+            rewardId = [args stringValue];
         }
+
         BOOL isShow = ([method rangeOfString:@"show" options:NSCaseInsensitiveSearch].location != NSNotFound);
         BOOL isDestroy = ([method rangeOfString:@"destroy" options:NSCaseInsensitiveSearch].location != NSNotFound);
-        diag([NSString stringWithFormat:@"%@ :: %@%@", name, method, isShow ? @" -> BLOCK" : (isDestroy ? @" -> HOLD" : @"")]);
+        diag([NSString stringWithFormat:@"%@ :: %@%@", name, method, isShow ? @" -> BLOCK" : (isDestroy ? @" -> DESTROY" : @"")]);
 
         if (isDestroy) {
-            // 拦截 destroy，延迟执行，给 Dart 时间处理 onAdReward 事件
-            diag(@"HOLD destroy");
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                FlutterMethodCallHandler orig = objc_getAssociatedObject(self, &kOrigHandlerKey);
-                if (orig) { orig(call, result); }
-                else if (result) result(nil);
-            });
+            // destroy 正常执行，不挂起
+            FlutterMethodCallHandler orig = objc_getAssociatedObject(self, &kOrigHandlerKey);
+            if (orig) { orig(call, result); return; }
+            if (result) result(nil);
             return;
         }
 
@@ -179,12 +198,27 @@ static void hooks_setMethodCallHandler(id self, SEL _cmd, FlutterMethodCallHandl
             return;
         }
 
-        NSDictionary *reward = rewardDict(rewardId);
+        // showAd：保留原始参数，发送奖励事件
+        NSMutableDictionary *reward = [NSMutableDictionary dictionaryWithDictionary:@{
+            @"isReward": @YES,
+            @"rewardId": rewardId ?: @"",
+            @"transId": @"local_bypass",
+            @"code": @200,
+            @"msg": @"操作成功",
+            @"reward": @YES,
+            @"success": @YES
+        }];
+        // 合并原始参数
+        if ([args isKindOfClass:[NSDictionary class]]) {
+            for (NSString *k in args) {
+                if (!reward[k]) reward[k] = args[k];
+            }
+        }
         diag([NSString stringWithFormat:@"BLOCK showAd rewardId=%@", rewardId]);
         // 发送全套奖励事件到所有广告通道
         emitAdEvents(reward);
-        // 返回结果
-        if (result) result(isRewardChannel ? reward : @YES);
+        // 返回 nil（void），让上层调用链继续
+        if (result) result(nil);
     };
     if (origSetHandler) origSetHandler(self, _cmd, hooked);
 }
@@ -250,7 +284,7 @@ static void install_hooks(void) {
         }
     }
     gHooked = YES;
-    diag(@"HJBlocker v11 READY");
+    diag(@"HJBlocker v13 READY");
 }
 
 __attribute__((constructor)) static void huijing_ad_blocker_init(void) {
