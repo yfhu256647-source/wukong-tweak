@@ -167,15 +167,9 @@ static void hooks_setMethodCallHandler(id self, SEL _cmd, FlutterMethodCallHandl
         }
 
         NSDictionary *reward = rewardDict(rewardId);
-        // 关键：事件必须在 result 之前送达，且 result 需延迟返回，给 Dart 时间处理 onAdReward
-        // 再触发 destroy，避免 destroy 先于 onAdReward 被处理
-        // 返回 @YES（布尔），避免 Dart 侧类型不匹配导致静默失败
-        emitAdEvents(reward);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            emitAdEvents(reward);
-            if (result) result(@YES);
-        });
+        diag([NSString stringWithFormat:@"BLOCK showAd rewardId=%@", rewardId]);
+        // 先直接返回，不延时、不伪造事件（待定位真实回调后修改）
+        if (result) result(isRewardChannel ? reward : @YES);
     };
     if (origSetHandler) origSetHandler(self, _cmd, hooked);
 }
@@ -241,7 +235,7 @@ static void install_hooks(void) {
         }
     }
     gHooked = YES;
-    diag(@"HJBlocker v9 READY");
+    diag(@"HJBlocker v10 READY");
 }
 
 __attribute__((constructor)) static void huijing_ad_blocker_init(void) {
