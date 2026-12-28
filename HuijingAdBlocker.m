@@ -156,7 +156,20 @@ static void hooks_setMethodCallHandler(id self, SEL _cmd, FlutterMethodCallHandl
             }
         }
         BOOL isShow = ([method rangeOfString:@"show" options:NSCaseInsensitiveSearch].location != NSNotFound);
-        diag([NSString stringWithFormat:@"%@ :: %@%@", name, method, isShow ? @" -> BLOCK" : @""]);
+        BOOL isDestroy = ([method rangeOfString:@"destroy" options:NSCaseInsensitiveSearch].location != NSNotFound);
+        diag([NSString stringWithFormat:@"%@ :: %@%@", name, method, isShow ? @" -> BLOCK" : (isDestroy ? @" -> HOLD" : @"")]);
+
+        if (isDestroy) {
+            // 拦截 destroy，延迟执行，给 Dart 时间处理 onAdReward 事件
+            diag(@"HOLD destroy");
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                FlutterMethodCallHandler orig = objc_getAssociatedObject(self, &kOrigHandlerKey);
+                if (orig) { orig(call, result); }
+                else if (result) result(nil);
+            });
+            return;
+        }
 
         if (!isShow) {
             // load / isReady / init 等放行原生 handler，让 SDK 真实加载
@@ -168,7 +181,9 @@ static void hooks_setMethodCallHandler(id self, SEL _cmd, FlutterMethodCallHandl
 
         NSDictionary *reward = rewardDict(rewardId);
         diag([NSString stringWithFormat:@"BLOCK showAd rewardId=%@", rewardId]);
-        // 先直接返回，不延时、不伪造事件（待定位真实回调后修改）
+        // 发送全套奖励事件到所有广告通道
+        emitAdEvents(reward);
+        // 返回结果
         if (result) result(isRewardChannel ? reward : @YES);
     };
     if (origSetHandler) origSetHandler(self, _cmd, hooked);
@@ -235,7 +250,7 @@ static void install_hooks(void) {
         }
     }
     gHooked = YES;
-    diag(@"HJBlocker v10 READY");
+    diag(@"HJBlocker v11 READY");
 }
 
 __attribute__((constructor)) static void huijing_ad_blocker_init(void) {
