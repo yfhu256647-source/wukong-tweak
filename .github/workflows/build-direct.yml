@@ -1,0 +1,32 @@
+name: Build HuijingAdBlocker dylib (direct clang)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build dylib with Xcode clang
+        run: |
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          echo "SDK=$SDK"
+          xcrun --sdk iphoneos clang -dynamiclib -arch arm64 \
+            -isysroot "$SDK" -miphoneos-version-min=13.0 \
+            -fobjc-arc -Iinclude \
+            -framework Foundation -framework UIKit \
+            HuijingAdBlocker.m -o libHuijingAdBlocker.dylib
+          codesign -fs - libHuijingAdBlocker.dylib
+          file libHuijingAdBlocker.dylib
+          otool -L libHuijingAdBlocker.dylib
+
+      - name: Upload dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: HuijingAdBlocker-dylib
+          path: libHuijingAdBlocker.dylib
+          if-no-files-found: error
