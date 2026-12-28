@@ -1,6 +1,9 @@
-// HuijingAdBlocker.m v5
-// 悟空影视激励广告跳过 tweak（纯 ObjC runtime，零越狱依赖）
-// v5: 只拦 show/showAD 展示方法；load/isReady/init 等放行原生 handler，让 Dart 正常走完加载流程
+// HuijingAdBlocker.m v6
+// 悟空影视激励/插屏广告绕过（纯 ObjC runtime，零越狱依赖）
+// v6 关键修复：v5 已能推进到 reward :: showAd，但事件只发到 setMethodCallHandler 注册的
+//   通用通道；原生插件实际用带后缀的 com.huijingads/reward.<id> 通道向 Dart 推事件。
+//   本版 hook FlutterMethodChannel 初始化，收集所有 com.huijingads* 通道（含带后缀的），
+//   放行 load/isReady 给原生 SDK，仅拦 show* 直接回奖励并发送全套事件到全部广告通道。
 
 #import <Flutter/Flutter.h>
 #import <UIKit/UIKit.h>
@@ -10,9 +13,20 @@ static NSString *const kAdPrefix = @"com.huijingads";
 static char kOrigHandlerKey;
 
 typedef void (*SetHandlerIMP)(id, SEL, FlutterMethodCallHandler);
+typedef void (*SetStreamIMP)(id, SEL, id);
+typedef FlutterError *(*OnListenIMP)(id, SEL, id, FlutterEventSink);
+typedef id (*InitChannelIMP)(id, SEL, NSString *, id, id);
+typedef id (*InitChannelQueueIMP)(id, SEL, NSString *, id, id, id);
+
 static SetHandlerIMP origSetHandler = NULL;
+static SetStreamIMP origSetStream = NULL;
+static OnListenIMP origOnListen = NULL;
+static InitChannelIMP origInitChannel = NULL;
+static InitChannelQueueIMP origInitChannelQueue = NULL;
 static BOOL gHooked = NO;
+static BOOL gEventHooked = NO;
 static NSMutableArray<FlutterMethodChannel *> *gAdChannels = nil;
+static NSMutableArray *gEventSinks = nil;
 static UILabel *gDiagLabel = nil;
 
 static void diag(NSString *msg) {
@@ -26,7 +40,7 @@ static void diag(NSString *msg) {
             if (!win && [UIApplication sharedApplication].windows.count)
                 win = [UIApplication sharedApplication].windows.firstObject;
             if (!win) return;
-            gDiagLabel = [[UILabel alloc] initWithFrame:CGRectMake(4, 46, 360, 116)];
+            gDiagLabel = [[UILabel alloc] initWithFrame:CGRectMake(4, 46, 380, 116)];
             gDiagLabel.numberOfLines = 8;
             gDiagLabel.font = [UIFont fontWithName:@"Menlo" size:9];
             gDiagLabel.textColor = [UIColor whiteColor];
@@ -52,6 +66,16 @@ static NSString *channelName(id ch) {
     return [name isKindOfClass:[NSString class]] ? name : @"<unknown>";
 }
 
+static void addAdChannel(id ch, NSString *name) {
+    if (!ch || ![name hasPrefix:kAdPrefix]) return;
+    @synchronized (gAdChannels) {
+        if (![gAdChannels containsObject:ch]) {
+            [gAdChannels addObject:ch];
+            diag([NSString stringWithFormat:@"CH %@", name]);
+        }
+    }
+}
+
 static NSDictionary *rewardDict(NSString *rewardId) {
     return @{
         @"isReward": @YES,
@@ -67,11 +91,34 @@ static NSDictionary *rewardDict(NSString *rewardId) {
 static void emitAdEvents(NSDictionary *reward) {
     NSArray *channels;
     @synchronized (gAdChannels) { channels = [gAdChannels copy]; }
-    for (NSString *ev in @[@"onAdReward", @"onAdClose"]) {
+    NSArray *sinks;
+    @synchronized (gEventSinks) { sinks = [gEventSinks copy]; }
+    for (NSString *ev in @[@"onAdSucceed", @"onAdExposure", @"onAdReward", @"onAdClose"]) {
+        NSMutableDictionary *payload = [reward mutableCopy];
+        payload[@"event"] = ev;
+        payload[@"isReward"] = @YES;
         for (FlutterMethodChannel *ch in channels) {
-            @try { [ch invokeMethod:ev arguments:reward]; } @catch (NSException *e) {}
+            @try { [ch invokeMethod:ev arguments:payload]; } @catch (NSException *e) {}
+        }
+        for (id sink in sinks) {
+            @try {
+                FlutterEventSink s = (FlutterEventSink)sink;
+                s(payload);
+            } @catch (NSException *e) {}
         }
     }
+}
+
+static id hooks_initWithName(id self, SEL _cmd, NSString *name, id messenger, id codec) {
+    id ch = origInitChannel ? origInitChannel(self, _cmd, name, messenger, codec) : nil;
+    addAdChannel(ch, name);
+    return ch;
+}
+
+static id hooks_initWithNameQueue(id self, SEL _cmd, NSString *name, id messenger, id codec, id queue) {
+    id ch = origInitChannelQueue ? origInitChannelQueue(self, _cmd, name, messenger, codec, queue) : nil;
+    addAdChannel(ch, name);
+    return ch;
 }
 
 static void hooks_setMethodCallHandler(id self, SEL _cmd, FlutterMethodCallHandler handler) {
@@ -80,11 +127,8 @@ static void hooks_setMethodCallHandler(id self, SEL _cmd, FlutterMethodCallHandl
         if (origSetHandler) origSetHandler(self, _cmd, handler);
         return;
     }
-    @synchronized (gAdChannels) {
-        if (![gAdChannels containsObject:self]) [gAdChannels addObject:self];
-    }
+    addAdChannel(self, name);
     objc_setAssociatedObject(self, &kOrigHandlerKey, handler, OBJC_ASSOCIATION_COPY_NONATOMIC);
-    diag([NSString stringWithFormat:@"CH %@", name]);
 
     BOOL isRewardChannel = [name containsString:@"reward"];
     FlutterMethodCallHandler hooked = ^(FlutterMethodCall *call, FlutterResult result) {
@@ -92,50 +136,97 @@ static void hooks_setMethodCallHandler(id self, SEL _cmd, FlutterMethodCallHandl
         NSDictionary *args = [call arguments];
         NSString *rewardId = @"";
         if ([args isKindOfClass:[NSDictionary class]]) {
-            for (NSString *k in @[@"rewardId", @"id", @"adId"]) {
+            for (NSString *k in @[@"rewardId", @"id", @"adId", @"posId"]) {
                 if ([args[k] isKindOfClass:[NSString class]]) { rewardId = args[k]; break; }
             }
         }
-        diag([NSString stringWithFormat:@"%@ :: %@", name, method]);
-
         BOOL isShow = ([method rangeOfString:@"show" options:NSCaseInsensitiveSearch].location != NSNotFound);
+        diag([NSString stringWithFormat:@"%@ :: %@%@", name, method, isShow ? @" -> BLOCK" : @""]);
+
         if (!isShow) {
-            // load / isReady / init 等全部放行原生 handler，保持 SDK 真实加载与事件链路
+            // load / isReady / init 等放行原生 handler，让 SDK 真实加载
             FlutterMethodCallHandler orig = objc_getAssociatedObject(self, &kOrigHandlerKey);
             if (orig) { orig(call, result); return; }
             if (result) result(nil);
             return;
         }
 
-        // 拦截展示：不播广告，直接回奖励字典并广播奖励/关闭事件
         NSDictionary *reward = rewardDict(rewardId);
-        if (isRewardChannel) {
-            if (result) result(reward);
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{ emitAdEvents(reward); });
-        } else {
-            if (result) result(nil);
-        }
+        if (result) result(isRewardChannel ? reward : @YES);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ emitAdEvents(reward); });
     };
     if (origSetHandler) origSetHandler(self, _cmd, hooked);
+}
+
+static FlutterError *hooks_onListen(id self, SEL _cmd, id arguments, FlutterEventSink eventSink) {
+    if (eventSink) {
+        @synchronized (gEventSinks) {
+            [gEventSinks addObject:[eventSink copy]];
+        }
+    }
+    if (origOnListen) return origOnListen(self, _cmd, arguments, eventSink);
+    return nil;
+}
+
+static void hooks_setStreamHandler(id self, SEL _cmd, id handler) {
+    NSString *name = channelName(self);
+    if ([name hasPrefix:kAdPrefix]) {
+        diag([NSString stringWithFormat:@"EV %@", name]);
+        Class hc = [handler class];
+        if (hc && [handler respondsToSelector:@selector(onListenWithArguments:eventSink:)]) {
+            SEL sel = @selector(onListenWithArguments:eventSink:);
+            Method m = class_getInstanceMethod(hc, sel);
+            if (m && !gEventHooked) {
+                origOnListen = (OnListenIMP)method_getImplementation(m);
+                class_replaceMethod(hc, sel, (IMP)hooks_onListen, method_getTypeEncoding(m));
+                gEventHooked = YES;
+            }
+        }
+    }
+    if (origSetStream) origSetStream(self, _cmd, handler);
 }
 
 static void install_hooks(void) {
     if (gHooked) return;
     Class cls = objc_getClass("FlutterMethodChannel");
-    if (!cls) return;
-    SEL sel = @selector(setMethodCallHandler:);
-    Method m = class_getInstanceMethod(cls, sel);
-    if (!m) return;
-    origSetHandler = (SetHandlerIMP)method_getImplementation(m);
-    class_replaceMethod(cls, sel, (IMP)hooks_setMethodCallHandler, method_getTypeEncoding(m));
+    if (cls) {
+        SEL sel = @selector(setMethodCallHandler:);
+        Method m = class_getInstanceMethod(cls, sel);
+        if (m) {
+            origSetHandler = (SetHandlerIMP)method_getImplementation(m);
+            class_replaceMethod(cls, sel, (IMP)hooks_setMethodCallHandler, method_getTypeEncoding(m));
+        }
+        sel = @selector(initWithName:binaryMessenger:codec:);
+        m = class_getInstanceMethod(cls, sel);
+        if (m) {
+            origInitChannel = (InitChannelIMP)method_getImplementation(m);
+            class_replaceMethod(cls, sel, (IMP)hooks_initWithName, method_getTypeEncoding(m));
+        }
+        sel = @selector(initWithName:binaryMessenger:codec:taskQueue:);
+        m = class_getInstanceMethod(cls, sel);
+        if (m) {
+            origInitChannelQueue = (InitChannelQueueIMP)method_getImplementation(m);
+            class_replaceMethod(cls, sel, (IMP)hooks_initWithNameQueue, method_getTypeEncoding(m));
+        }
+    }
+    Class evCls = objc_getClass("FlutterEventChannel");
+    if (evCls) {
+        SEL sel = @selector(setStreamHandler:);
+        Method m = class_getInstanceMethod(evCls, sel);
+        if (m && !origSetStream) {
+            origSetStream = (SetStreamIMP)method_getImplementation(m);
+            class_replaceMethod(evCls, sel, (IMP)hooks_setStreamHandler, method_getTypeEncoding(m));
+        }
+    }
     gHooked = YES;
-    diag(@"HJBlocker v5 READY");
+    diag(@"HJBlocker v6 READY");
 }
 
 __attribute__((constructor)) static void huijing_ad_blocker_init(void) {
     if (![[[NSBundle mainBundle] bundleIdentifier] isEqualToString:@"com.xdasda.jiamubao"]) return;
     gAdChannels = [NSMutableArray array];
+    gEventSinks = [NSMutableArray array];
     install_hooks();
     for (int delay = 1; delay <= 3; delay++) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
