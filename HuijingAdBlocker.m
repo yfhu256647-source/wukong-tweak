@@ -150,11 +150,12 @@ static void hooks_setMethodCallHandler(id self, SEL _cmd, FlutterMethodCallHandl
         NSString *method = call.method ?: @"";
         NSDictionary *args = [call arguments];
         // 保留原始参数，完整记录类型和内容
-        NSString *argType = [args isKindOfClass:[NSDictionary class]] ? @"dict" :
-                            [args isKindOfClass:[NSArray class]] ? @"array" :
-                            [args isKindOfClass:[NSString class]] ? @"string" :
-                            [args isKindOfClass:[NSNumber class]] ? @"number" :
-                            args ? NSStringFromClass([args class]) : @"nil";
+        NSString *argType = @"nil";
+        if ([args isKindOfClass:[NSDictionary class]]) argType = @"dict";
+        else if ([args isKindOfClass:[NSArray class]]) argType = @"array";
+        else if ([args isKindOfClass:[NSString class]]) argType = @"string";
+        else if ([args isKindOfClass:[NSNumber class]]) argType = @"number";
+        else if (args) argType = NSStringFromClass([args class]);
         diag([NSString stringWithFormat:@"%@ :: %@ argType=%@", name, method, argType]);
         if ([args isKindOfClass:[NSDictionary class]]) {
             diag([NSString stringWithFormat:@"keys=%@", [[args allKeys] componentsJoinedByString:@","]]);
