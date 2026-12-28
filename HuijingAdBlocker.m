@@ -88,24 +88,39 @@ static NSDictionary *rewardDict(NSString *rewardId) {
     };
 }
 
-static void emitAdEvents(NSDictionary *reward) {
+static void emitOne(NSString *ev, NSDictionary *payload) {
     NSArray *channels;
     @synchronized (gAdChannels) { channels = [gAdChannels copy]; }
     NSArray *sinks;
     @synchronized (gEventSinks) { sinks = [gEventSinks copy]; }
-    for (NSString *ev in @[@"onAdSucceed", @"onAdExposure", @"onAdReward", @"onAdClose"]) {
+    for (FlutterMethodChannel *ch in channels) {
+        @try { [ch invokeMethod:ev arguments:payload]; } @catch (NSException *e) {}
+    }
+    for (id sink in sinks) {
+        @try {
+            FlutterEventSink s = (FlutterEventSink)sink;
+            s(payload);
+        } @catch (NSException *e) {}
+    }
+}
+
+static void emitAdEvents(NSDictionary *reward) {
+    // 先关键奖励/关闭事件，再辅助事件；isReward 同时覆盖 bool / int / 字符串三种编码
+    for (NSString *ev in @[@"onAdReward", @"onAdClose"]) {
+        for (id rv in @[@YES, @1, @"1", @"true"]) {
+            NSMutableDictionary *payload = [reward mutableCopy];
+            payload[@"event"] = ev;
+            payload[@"isReward"] = rv;
+            payload[@"reward"] = rv;
+            payload[@"success"] = rv;
+            emitOne(ev, payload);
+        }
+    }
+    for (NSString *ev in @[@"onAdSucceed", @"onAdExposure"]) {
         NSMutableDictionary *payload = [reward mutableCopy];
         payload[@"event"] = ev;
         payload[@"isReward"] = @YES;
-        for (FlutterMethodChannel *ch in channels) {
-            @try { [ch invokeMethod:ev arguments:payload]; } @catch (NSException *e) {}
-        }
-        for (id sink in sinks) {
-            @try {
-                FlutterEventSink s = (FlutterEventSink)sink;
-                s(payload);
-            } @catch (NSException *e) {}
-        }
+        emitOne(ev, payload);
     }
 }
 
@@ -152,8 +167,10 @@ static void hooks_setMethodCallHandler(id self, SEL _cmd, FlutterMethodCallHandl
         }
 
         NSDictionary *reward = rewardDict(rewardId);
+        // 关键：事件必须在 result 之前同步送达，否则 Dart 收到结果后马上 destroy 并撤掉监听
+        emitAdEvents(reward);
         if (result) result(isRewardChannel ? reward : @YES);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ emitAdEvents(reward); });
     };
     if (origSetHandler) origSetHandler(self, _cmd, hooked);
@@ -220,7 +237,7 @@ static void install_hooks(void) {
         }
     }
     gHooked = YES;
-    diag(@"HJBlocker v6 READY");
+    diag(@"HJBlocker v7 READY");
 }
 
 __attribute__((constructor)) static void huijing_ad_blocker_init(void) {
